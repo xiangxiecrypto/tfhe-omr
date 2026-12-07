@@ -16,19 +16,23 @@ use algebra::{
     modulus::{BarrettModulus, PowOf2Modulus, ShoupFactor},
     ntt::{NttTable, NumberTheoryTransform},
     polynomial::{FieldNttPolynomial, FieldPolynomial},
-    reduce::{ModulusValue, Reduce, ReduceAddAssign},
+    reduce::{ModulusValue, Reduce, ReduceDotProduct, ReduceSub},
     utils::Size,
     Field, NttField,
 };
 use fhe_core::{
     lwe_modulus_switch, lwe_modulus_switch_assign, BlindRotationKey, CmLweCiphertext,
-    LweCiphertext, NonPowOf2LweKeySwitchingKey, NttRlweCiphertext, RlweCiphertext, TraceKey,
+    LweCiphertext, NonPowOf2LweKeySwitchingKey, NttRlweCiphertext, NttRlweSecretKey,
+    RlweCiphertext, TraceKey,
 };
 use lattice::NttRlwe;
 
+use crate::key_gen::SecretKeyPack;
+use crate::lut::negacyclic_lut_from_sparse_values;
 use crate::{
-    payload::PayloadByteType, ClueValue, DetectionKey, FirstLevelField, InterLweValue, LookUpTable,
-    OmrParameters, Payload, RetrievalParams, SecondLevelField, PAYLOAD_LENGTH,
+    payload::PayloadByteType, ClueValue, DetectNoiseInfo, DetectionKey, FirstLevelField,
+    InterLweValue, NoiseByCoefficient, NoiseStats, OmrParameters, OutputValue, Payload,
+    RetrievalParams, SecondLevelField, PAYLOAD_LENGTH,
 };
 
 /// Server-side detector that turns clues into a digest via bootstrapping + RLWE encoding.
@@ -162,6 +166,73 @@ impl Detector {
             self.detection_key
                 .second_level_blind_rotation_key()
                 .ntt_table(),
+        )
+    }
+
+    /// Detects the message and returns noise statistics around the trace boundary.
+    pub fn detect_with_noise_info(
+        &self,
+        clues: &CmLweCiphertext<ClueValue>,
+        secret_key_pack: &SecretKeyPack,
+    ) -> (NttRlweCiphertext<SecondLevelField>, DetectNoiseInfo) {
+        let params = self.detection_key.params();
+        let expected_intermediate = expected_intermediate_plaintext(clues, secret_key_pack, params);
+        let second_level_key = secret_key_pack.second_level_ntt_rlwe_secret_key();
+        let second_level_ntt_table = secret_key_pack.second_level_ntt_table();
+
+        let clues = extract_clues_and_modulus_switch(clues, params);
+
+        let intermediate = first_level_bootstrapping(
+            &clues,
+            self.detection_key.first_level_blind_rotation_key(),
+            self.detection_key.first_level_key_switching_key(),
+            &self.first_level_lut,
+            params,
+        );
+
+        let mut after_first_level_bootstrapping = NoiseStats::default();
+        if expected_intermediate == params.clue_count() as InterLweValue {
+            after_first_level_bootstrapping.record(intermediate_lwe_noise(
+                &intermediate,
+                expected_intermediate,
+                secret_key_pack,
+                params,
+            ));
+        }
+
+        let ciphertext = second_level_bootstrapping(
+            intermediate,
+            self.detection_key.second_level_blind_rotation_key(),
+            &self.second_level_lut,
+            params,
+        );
+
+        let after_second_level_bootstrapping = noise_by_coefficient(
+            &decrypt_second_level_rlwe(&ciphertext, second_level_key, second_level_ntt_table),
+            params.output_plain_modulus_value(),
+        );
+
+        let result = hom_trace(
+            ciphertext,
+            self.detection_key.trace_key(),
+            self.detection_key.second_level_ring_dimension_inv(),
+            self.detection_key
+                .second_level_blind_rotation_key()
+                .ntt_table(),
+        );
+
+        let after_hom_trace = noise_by_coefficient(
+            &decrypt_second_level_ntt_rlwe(&result, second_level_key, second_level_ntt_table),
+            params.output_plain_modulus_value(),
+        );
+
+        (
+            result,
+            DetectNoiseInfo {
+                after_first_level_bootstrapping,
+                after_second_level_bootstrapping,
+                after_hom_trace,
+            },
         )
     }
 
@@ -451,6 +522,91 @@ impl Detector {
 
         combinations
     }
+
+    /// Analyzes noise in ciphertexts returned by [`Self::encode_pertinent_payloads`].
+    ///
+    /// This only measures noise after payload encoding. It rebuilds the true expected
+    /// weighted payload values from `payloads`, `pertinent_indices`, and `seed`, then
+    /// compares decrypted coefficients against those known encodings.
+    ///
+    /// This intentionally does not round the decrypted value to the nearest plaintext
+    /// first: nearest-message rounding can hide decoding failures by choosing the wrong
+    /// plaintext as the reference.
+    #[allow(clippy::too_many_arguments)]
+    pub fn analyze_encode_pertinent_payloads_noise(
+        &self,
+        encoded_payloads: &[NttRlweCiphertext<SecondLevelField>],
+        payloads: &[Payload],
+        pertinent_indices: &[usize],
+        seed: [u8; 32],
+        combination_count: usize,
+        cmb_count_per_cipher: usize,
+        secret_key_pack: &SecretKeyPack,
+    ) -> NoiseStats {
+        let params = self.detection_key.params();
+        let payloads_count = payloads.len();
+        let expected_cipher_count = combination_count.div_ceil(cmb_count_per_cipher);
+        assert_eq!(
+            encoded_payloads.len(),
+            expected_cipher_count,
+            "Invalid encoded payload ciphertext count."
+        );
+        assert!(
+            pertinent_indices.iter().all(|&i| i < payloads_count),
+            "Invalid pertinent payload index."
+        );
+
+        let p = params.output_plain_modulus_value();
+        let p_u64 = p;
+        let distr = Uniform::new(0, p as PayloadByteType);
+        let mut weights = vec![0; combination_count * payloads_count];
+
+        distr
+            .sample_iter(&mut rand::rngs::StdRng::from_seed(seed))
+            .zip(weights.iter_mut())
+            .for_each(|(weight, w)| {
+                *w = weight;
+            });
+
+        let second_level_key = secret_key_pack.second_level_ntt_rlwe_secret_key();
+        let second_level_ntt_table = secret_key_pack.second_level_ntt_table();
+        let mut stats = NoiseStats::default();
+
+        encoded_payloads
+            .iter()
+            .enumerate()
+            .for_each(|(cipher_i, ciphertext)| {
+                let decrypted = decrypt_second_level_ntt_rlwe(
+                    ciphertext,
+                    second_level_key,
+                    second_level_ntt_table,
+                );
+
+                for cmb_i in 0..cmb_count_per_cipher {
+                    let combination_i = cipher_i * cmb_count_per_cipher + cmb_i;
+                    if combination_i >= combination_count {
+                        break;
+                    }
+
+                    let slot_offset = cmb_i * PAYLOAD_LENGTH;
+                    let slots = &decrypted.as_slice()[slot_offset..slot_offset + PAYLOAD_LENGTH];
+                    let weights = &weights
+                        [combination_i * payloads_count..(combination_i + 1) * payloads_count];
+
+                    slots.iter().enumerate().for_each(|(byte_i, &coeff)| {
+                        let expected = pertinent_indices.iter().fold(0u64, |acc, &payload_i| {
+                            (acc + weights[payload_i] as u64 * payloads[payload_i].0[byte_i] as u64)
+                                % p_u64
+                        }) as OutputValue;
+                        let expected = encode_output_value(expected, p);
+
+                        stats.record(coefficient_noise_from_encoded(coeff, expected));
+                    });
+                }
+            });
+
+        stats
+    }
 }
 
 /// LUT for first-layer functional bootstrapping (homomorphic decryption).
@@ -460,19 +616,16 @@ pub fn first_level_lut(
     output_plain_modulus: usize,
 ) -> FieldPolynomial<FirstLevelField> {
     let q = <FirstLevelField as Field>::MODULUS_VALUE;
-    let log = output_plain_modulus.trailing_zeros() - 1;
-    let scale_one = ((q >> log) + 1) >> 1;
+    let scale_one =
+        round_div(q as u128, output_plain_modulus as u128) as <FirstLevelField as Field>::ValueT;
     let scale_minus_one = q - scale_one;
-    let log_plain_modulus = input_plain_modulus.trailing_zeros();
 
-    [
-        scale_one,
+    negacyclic_lut_from_sparse_values::<FirstLevelField>(
+        rlwe_dimension,
+        input_plain_modulus,
         FirstLevelField::ZERO,
-        FirstLevelField::ZERO,
-        FirstLevelField::ZERO,
-        scale_minus_one,
-    ]
-    .negacyclic_lut(rlwe_dimension, log_plain_modulus)
+        &[(0, scale_one), (input_plain_modulus / 2, scale_minus_one)],
+    )
 }
 
 /// LUT for second-layer functional bootstrapping (homomorphic checking).
@@ -482,24 +635,202 @@ pub fn second_level_lut(
     input_plain_modulus: usize,
     output_plain_modulus: usize,
 ) -> FieldPolynomial<SecondLevelField> {
+    let scale_one = output_scale_one(output_plain_modulus as OutputValue);
+
+    negacyclic_lut_from_sparse_values::<SecondLevelField>(
+        rlwe_dimension,
+        input_plain_modulus,
+        SecondLevelField::ZERO,
+        &[(clue_count, scale_one)],
+    )
+}
+
+fn decrypt_second_level_rlwe(
+    ciphertext: &RlweCiphertext<SecondLevelField>,
+    secret_key: &NttRlweSecretKey<SecondLevelField>,
+    ntt_table: &<SecondLevelField as NttField>::Table,
+) -> FieldPolynomial<SecondLevelField> {
+    let a_mul_s =
+        ntt_table.inverse_transform_inplace(ntt_table.transform(ciphertext.a()) * &**secret_key);
+
+    ciphertext.b() - a_mul_s
+}
+
+fn decrypt_second_level_ntt_rlwe(
+    ciphertext: &NttRlweCiphertext<SecondLevelField>,
+    secret_key: &NttRlweSecretKey<SecondLevelField>,
+    ntt_table: &<SecondLevelField as NttField>::Table,
+) -> FieldPolynomial<SecondLevelField> {
+    let decrypted_ntt = ciphertext.b() - ciphertext.a().clone() * &**secret_key;
+    ntt_table.inverse_transform_inplace(decrypted_ntt)
+}
+
+fn expected_intermediate_plaintext(
+    clues: &CmLweCiphertext<ClueValue>,
+    secret_key_pack: &SecretKeyPack,
+    params: &OmrParameters,
+) -> InterLweValue {
+    let clue_plain_modulus = params.clue_plain_modulus_value();
+    let minus_one_message = clue_plain_modulus >> 1;
+
+    let mut expected = 0i64;
+    clues
+        .extract_all(params.clue_cipher_modulus())
+        .iter()
+        .map(|clue| secret_key_pack.decrypt_clue(clue))
+        .for_each(|message| {
+            if message == 0 {
+                expected += 1;
+            } else if message == minus_one_message {
+                expected -= 1;
+            }
+        });
+
+    let plain_modulus = params.intermediate_lwe_plain_modulus_value() as i64;
+    expected.rem_euclid(plain_modulus) as InterLweValue
+}
+
+fn intermediate_lwe_noise(
+    ciphertext: &LweCiphertext<InterLweValue>,
+    expected_plaintext: InterLweValue,
+    secret_key_pack: &SecretKeyPack,
+    params: &OmrParameters,
+) -> f64 {
+    let lwe_params = params.intermediate_lwe_params();
+    let modulus = lwe_params.cipher_modulus;
+    let a_mul_s = modulus.reduce_dot_product(
+        ciphertext.a(),
+        secret_key_pack.intermediate_lwe_secret_key(),
+    );
+    let decrypted_phase = modulus.reduce_sub(ciphertext.b(), a_mul_s);
+    let expected_encoded = encode_lwe_plaintext(
+        expected_plaintext,
+        lwe_params.plain_modulus_value,
+        lwe_params.cipher_modulus_value,
+    );
+    let cipher_modulus = modulus_value_as_u128(lwe_params.cipher_modulus_value);
+
+    centered_noise_from_encoded(
+        decrypted_phase as u128,
+        expected_encoded as u128,
+        cipher_modulus,
+    )
+}
+
+fn noise_by_coefficient(
+    decrypted: &FieldPolynomial<SecondLevelField>,
+    plain_modulus: OutputValue,
+) -> NoiseByCoefficient {
+    let mut noise = NoiseByCoefficient::default();
+
+    if let Some((&constant, other)) = decrypted.as_slice().split_first() {
+        noise
+            .constant
+            .record(coefficient_noise(constant, plain_modulus));
+
+        other.iter().for_each(|&coeff| {
+            noise.other.record(coefficient_noise(coeff, plain_modulus));
+        });
+    }
+
+    noise
+}
+
+#[inline]
+fn coefficient_noise(coeff: OutputValue, plain_modulus: OutputValue) -> f64 {
     let q = <SecondLevelField as Field>::MODULUS_VALUE;
-    let scale_one = if output_plain_modulus.is_power_of_two() {
-        let log = output_plain_modulus.trailing_zeros() - 1;
+    let decoded =
+        round_div(coeff as u128 * plain_modulus as u128, q as u128) as OutputValue % plain_modulus;
+    let encoded = encode_output_value(decoded, plain_modulus);
+
+    coefficient_noise_from_encoded(coeff, encoded)
+}
+
+#[inline]
+fn coefficient_noise_from_encoded(coeff: OutputValue, encoded: OutputValue) -> f64 {
+    let q = <SecondLevelField as Field>::MODULUS_VALUE;
+    centered_noise_from_encoded(coeff as u128, encoded as u128, q as u128)
+}
+
+#[inline]
+fn centered_noise_from_encoded(coeff: u128, encoded: u128, modulus: u128) -> f64 {
+    if coeff >= encoded {
+        let diff = coeff - encoded;
+        if diff <= modulus / 2 {
+            diff as f64
+        } else {
+            -((modulus - diff) as f64)
+        }
+    } else {
+        let diff = encoded - coeff;
+        if diff <= modulus / 2 {
+            -(diff as f64)
+        } else {
+            (modulus - diff) as f64
+        }
+    }
+}
+
+#[inline]
+fn modulus_value_as_u128(modulus: ModulusValue<InterLweValue>) -> u128 {
+    match modulus {
+        ModulusValue::Native => 1u128 << InterLweValue::BITS,
+        ModulusValue::PowerOf2(q) | ModulusValue::Prime(q) | ModulusValue::Others(q) => q as u128,
+    }
+}
+
+#[inline]
+fn encode_lwe_plaintext(
+    value: InterLweValue,
+    plain_modulus: InterLweValue,
+    cipher_modulus: ModulusValue<InterLweValue>,
+) -> InterLweValue {
+    debug_assert!(value < plain_modulus);
+
+    let modulus = modulus_value_as_u128(cipher_modulus);
+    let encoded = round_div(value as u128 * modulus, plain_modulus as u128);
+
+    match cipher_modulus {
+        ModulusValue::Native => encoded as InterLweValue,
+        ModulusValue::PowerOf2(q) | ModulusValue::Prime(q) | ModulusValue::Others(q) => {
+            (encoded % q as u128) as InterLweValue
+        }
+    }
+}
+
+#[inline]
+fn encode_output_value(value: OutputValue, plain_modulus: OutputValue) -> OutputValue {
+    debug_assert!(value < plain_modulus);
+
+    let q = <SecondLevelField as Field>::MODULUS_VALUE;
+    let half_p = (plain_modulus + 1) >> 1;
+    let centered = if value < half_p {
+        value
+    } else {
+        q - plain_modulus + value
+    };
+
+    SecondLevelField::mul(centered, output_scale_one(plain_modulus))
+}
+
+fn output_scale_one(plain_modulus: OutputValue) -> OutputValue {
+    let q = <SecondLevelField as Field>::MODULUS_VALUE;
+
+    if plain_modulus.is_power_of_two() {
+        let log = plain_modulus.trailing_zeros() - 1;
         ((q >> log) + 1) >> 1
     } else {
-        let delta = BigDecimal::from_u64(q).unwrap() / (output_plain_modulus as u64);
+        let delta = BigDecimal::from_u64(q).unwrap() / plain_modulus;
         delta
             .with_scale_round(0, RoundingMode::HalfUp)
             .to_u64()
             .unwrap()
-    };
-    let log_plain_modulus = input_plain_modulus.trailing_zeros();
+    }
+}
 
-    let mut data = vec![SecondLevelField::ZERO; input_plain_modulus];
-    data[clue_count * 2] = scale_one;
-
-    data.as_slice()
-        .negacyclic_lut(rlwe_dimension, log_plain_modulus)
+#[inline]
+fn round_div(numerator: u128, denominator: u128) -> u128 {
+    (numerator + denominator / 2) / denominator
 }
 
 fn extract_clues_and_modulus_switch(
@@ -562,35 +893,11 @@ fn first_level_bootstrapping(
         FirstLevelField::MODULUS,
     );
 
-    let intermediate_lwe_params = params.intermediate_lwe_params();
-    let intermediate_cipher_modulus_value = intermediate_lwe_params.cipher_modulus_value;
-    let intermediate_cipher_modulus = intermediate_lwe_params.cipher_modulus;
-    let intermediate_plain_modulus_value = intermediate_lwe_params.plain_modulus_value;
-
     // Modulus switching
-    let mut intermediate = lwe_modulus_switch(
+    let intermediate = lwe_modulus_switch(
         &intermediate,
         params.first_level_blind_rotation_params().modulus,
-        intermediate_cipher_modulus_value,
-    );
-
-    let log_plain_modulus = intermediate_plain_modulus_value.trailing_zeros();
-
-    // Add `clue count`
-    let clue_count = params.clue_count();
-    let scale = (clue_count as InterLweValue) * {
-        match intermediate_cipher_modulus_value {
-            ModulusValue::Native => 1 << (InterLweValue::BITS - log_plain_modulus),
-            ModulusValue::PowerOf2(q) => q >> log_plain_modulus,
-            ModulusValue::Prime(q) | ModulusValue::Others(q) => {
-                let temp = q >> (log_plain_modulus - 1);
-                (temp + 1) >> 1
-            }
-        }
-    };
-    intermediate_cipher_modulus.reduce_add_assign(
-        intermediate.b_mut(),
-        intermediate_cipher_modulus.reduce(scale),
+        params.intermediate_lwe_params().cipher_modulus_value,
     );
 
     intermediate
@@ -636,4 +943,61 @@ fn hom_trace(
     ciphertext.b_mut().mul_shoup_scalar_assign(n_inv);
     // Homomorphic Trace
     trace_key.trace(&ciphertext).to_ntt_rlwe(ntt_table)
+}
+
+#[cfg(test)]
+mod tests {
+    use itertools::Itertools;
+
+    use super::*;
+
+    #[test]
+    fn first_level_lut_matches_previous_dense_implementation() {
+        let params = OmrParameters::new();
+        let rlwe_dimension = params.first_level_ring_dimension();
+        let input_plain_modulus = params.clue_plain_modulus_value() as usize;
+        let output_plain_modulus = params.intermediate_lwe_plain_modulus_value() as usize;
+
+        assert_eq!(
+            input_plain_modulus, 8,
+            "previous first_level_lut used a fixed 5-value table for clue modulus 8"
+        );
+
+        let current = first_level_lut(rlwe_dimension, input_plain_modulus, output_plain_modulus);
+        let previous =
+            previous_first_level_lut(rlwe_dimension, input_plain_modulus, output_plain_modulus);
+
+        assert_eq!(current.as_slice(), previous.as_slice());
+    }
+
+    fn previous_first_level_lut(
+        rlwe_dimension: usize,
+        input_plain_modulus: usize,
+        output_plain_modulus: usize,
+    ) -> FieldPolynomial<FirstLevelField> {
+        let q = <FirstLevelField as Field>::MODULUS_VALUE;
+        let scale_one = round_div(q as u128, output_plain_modulus as u128)
+            as <FirstLevelField as Field>::ValueT;
+        let scale_minus_one = q - scale_one;
+        let values = [
+            scale_one,
+            FirstLevelField::ZERO,
+            FirstLevelField::ZERO,
+            FirstLevelField::ZERO,
+            scale_minus_one,
+        ];
+
+        let mut lut = <FieldPolynomial<FirstLevelField>>::zero(rlwe_dimension);
+
+        let half_delta = rlwe_dimension >> input_plain_modulus.trailing_zeros();
+
+        lut.as_mut_slice()
+            .chunks_mut(half_delta)
+            .zip(values.iter().interleave(values[1..].iter()))
+            .for_each(|(chunk, &value)| {
+                chunk.fill(value);
+            });
+
+        lut
+    }
 }

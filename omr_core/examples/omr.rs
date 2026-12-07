@@ -3,11 +3,15 @@
 
 use std::{collections::HashSet, time::Instant};
 
+use algebra::{reduce::ModulusValue, Field};
 use clap::Parser;
 use fhe_core::CmLweCiphertext;
 use indicatif::{ParallelProgressIterator, ProgressBar, ProgressStyle};
 use lattice::NttRlwe;
-use omr_core::{Detector, KeyGen, OmrParameters, Payload, SecondLevelField, SecretKeyPack, Sender};
+use omr_core::{
+    format_noise_growth, format_noise_snapshot, DetectNoiseInfo, Detector, InterLweValue, KeyGen,
+    OmrParameters, Payload, SecondLevelField, SecretKeyPack, Sender,
+};
 use rand::{
     rngs::{StdRng, ThreadRng},
     seq::SliceRandom,
@@ -157,14 +161,55 @@ fn omr(
 
     debug!("Detecting...");
     let start = Instant::now();
-    let pertinency_vector: Vec<NttRlwe<SecondLevelField>> = clues_list
+    let detected: Vec<(NttRlwe<SecondLevelField>, DetectNoiseInfo)> = clues_list
         .par_iter()
         .progress_with(pb.clone())
-        .map(|clues| detector.detect(clues))
+        .map(|clues| detector.detect_with_noise_info(clues, secret_key_pack))
         .collect();
     pb.finish();
     let end = Instant::now();
     debug!("Detect done");
+
+    let mut noise_info = DetectNoiseInfo::default();
+    let mut pertinency_vector = Vec::with_capacity(detected.len());
+    detected.into_iter().for_each(|(ciphertext, info)| {
+        pertinency_vector.push(ciphertext);
+        noise_info.merge(info);
+    });
+
+    let intermediate_lwe_params = detector.detection_key().params().intermediate_lwe_params();
+    info!(
+        "{}",
+        format_noise_snapshot(
+            "first_level_bootstrapping intermediate",
+            &noise_info.after_first_level_bootstrapping,
+            Some(
+                modulus_value_as_f64(intermediate_lwe_params.cipher_modulus_value)
+                    / (2.0 * intermediate_lwe_params.plain_modulus_value as f64),
+            ),
+        )
+    );
+    info!(
+        "{}",
+        format_noise_growth(
+            "hom_trace / constant coefficient",
+            "before",
+            "after",
+            &noise_info.after_second_level_bootstrapping.constant,
+            &noise_info.after_hom_trace.constant,
+        )
+    );
+    info!(
+        "{}",
+        format_noise_growth(
+            "hom_trace / other coefficients",
+            "before",
+            "after",
+            &noise_info.after_second_level_bootstrapping.other,
+            &noise_info.after_hom_trace.other,
+        )
+    );
+
     info!("detect time: {:?}", end - start);
     info!(
         "detect time per message: {:?}",
@@ -191,6 +236,9 @@ fn omr(
         (encode_indices_end - encode_indices_start) / max_encode_indices_cipher_count as u32
     );
 
+    let mut pertinent_indices = pertinent_set.iter().copied().collect::<Vec<usize>>();
+    pertinent_indices.sort_unstable();
+
     let seed = rng.gen();
 
     let combine_start = Instant::now();
@@ -207,8 +255,26 @@ fn omr(
         combine_end - combine_start
     );
 
-    let mut indices = pertinent_set.iter().copied().collect::<Vec<usize>>();
-    indices.sort_unstable();
+    let payload_noise = detector.analyze_encode_pertinent_payloads_noise(
+        &encode_pertinent_payloads,
+        &payloads,
+        &pertinent_indices,
+        seed,
+        retrieval_params.combination_count(),
+        retrieval_params.cmb_count_per_cipher(),
+        secret_key_pack,
+    );
+    info!(
+        "{}",
+        format_noise_snapshot(
+            "encode_pertinent_payloads",
+            &payload_noise,
+            Some(
+                <SecondLevelField as Field>::MODULUS_VALUE as f64
+                    / (2.0 * retrieval_params.index_modulus() as f64),
+            ),
+        )
+    );
 
     // retriever.test_combine(&indices, &combinations, &payloads, seed);
 
@@ -232,4 +298,11 @@ fn omr(
     }
 
     info!("All done");
+}
+
+fn modulus_value_as_f64(modulus: ModulusValue<InterLweValue>) -> f64 {
+    match modulus {
+        ModulusValue::Native => (1u128 << InterLweValue::BITS) as f64,
+        ModulusValue::PowerOf2(q) | ModulusValue::Prime(q) | ModulusValue::Others(q) => q as f64,
+    }
 }
