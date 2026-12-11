@@ -482,7 +482,9 @@ impl Detector {
 
                                     for (j, poly_chunk) in payload_ntt_poly
                                         .as_mut_slice()
-                                        .chunks_exact_mut(PAYLOAD_LENGTH)
+                                        .as_chunks_mut::<PAYLOAD_LENGTH>()
+                                        .0
+                                        .iter_mut()
                                         .take(cmb_count_per_cipher)
                                         .enumerate()
                                     {
