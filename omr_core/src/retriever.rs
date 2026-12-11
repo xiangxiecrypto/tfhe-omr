@@ -340,7 +340,7 @@ impl<F: NttField> Retriever<F> {
                     self.ntt_table.inverse_transform_slice(temp.as_mut_slice());
                     payload_chunk
                         .iter_mut()
-                        .zip(temp.as_slice().chunks_exact(PAYLOAD_LENGTH))
+                        .zip(temp.as_slice().as_chunks::<PAYLOAD_LENGTH>().0.iter())
                         .for_each(|(payload, dec_chunk)| {
                             payload
                                 .iter_mut()
